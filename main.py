@@ -6,37 +6,83 @@ Reads one snapshot ({"snapshot_date": ..., "games": [...]}) from
 {"ranked": [...]} with at most 10 eligible game ids to /output/<id>.out.
 
 How it works (fitted on the 12 public practice snapshots in the kit):
-each eligible game (visits < 25,000) gets a breakout probability from an
-ensemble of two models -- a small gradient-boosted tree model and a ridge
-regression on log future visits, calibrated to a probability -- both fed
-with per-game features of the 14 daily visit counts (level, log-linear
-growth slope, week-over-week growth, momentum, spike shape, favorites
-share, session length, age) plus the platform drift of that week.  Games
-are ranked by probability and the list length is chosen to maximise the
-expected DCG score; a viral week (many steadily growing games) always
-lists 10, and a week that looks like a no-breakout week (platform
-shrinking, few growers, no strong candidate) lists nothing, because any
-pick scores 0 there while an empty list scores 1.
+each eligible game (visits < 25,000) gets a breakout probability from a
+small gradient-boosted tree model -- 40 depth-2 trees on raw feature
+thresholds, fitted by logistic gradient boosting -- fed with per-game
+features of the 14 daily visit counts (level, log-linear growth slope,
+week-over-week growth, momentum, spike shape, favorites share, session
+length, age) plus the platform drift of that week.  Games are ranked by
+probability and the list length is chosen to maximise the expected DCG
+score; a viral week (many steadily growing games) always lists 10, and
+a week that looks like a no-breakout week (platform shrinking, few
+growers, no strong candidate) lists nothing, because any pick scores 0
+there while an empty list scores 1.
 
 Pure standard library, deterministic, no network, no randomness.
 """
 
-import bisect
 import json
 import math
 import os
 import sys
 
 # --------------------------------------------------------------------------
-# Fitted weights (see weights.json next to this file).
+# Fitted model: 40 depth-2 gradient-boosted trees, fitted by logistic
+# gradient boosting on the 12 public practice snapshots (breakout =
+# visits reach 100,000 within 30 days).  A tree is [feat, threshold,
+# left, right] where a child is either another [feat, threshold, ...]
+# node or a leaf value; a feature index refers to _FEATS below.
+# Probability = sigmoid(_GBM_BASE + _GBM_LR * sum of leaf values).
 # --------------------------------------------------------------------------
-_HERE = os.path.dirname(os.path.abspath(__file__))
-_W = None
-try:
-    with open(os.path.join(_HERE, "weights.json"), "r", encoding="utf-8") as fh:
-        _W = json.load(fh)
-except Exception:
-    _W = None
+_FEATS = ["logL", "logL7", "g7", "mom", "s14", "s7", "s14_old", "s7_old",
+          "s14_new", "old", "new", "spike", "spike_old", "lspike",
+          "lspike_old", "fav", "fav_old", "fav_new", "sess", "sess_old",
+          "sess_new", "logage", "logneed", "logvis", "nz", "cover",
+          "fav_sess", "L_s14old", "L_fav", "L_new", "ratio37"]
+_GBM_BASE = -3.5023
+_GBM_LR = 0.3
+_GBM_TREES = [
+    [30, 0.2061, [28, 0.3307, -0.9054, 0.0447], [11, 2.0561, 5.7481, 0.4137]],
+    [0, 5.5228, [20, 18.9167, -0.9137, 0.3128], [13, 0.0034, -0.5991, 1.7897]],
+    [28, 0.3307, [25, 0.1346, -0.895, -0.0425], [30, -0.0108, -0.6988, 1.2838]],
+    [28, 0.2401, [25, 0.1665, -0.9327, -0.0867], [21, 4.0859, 0.5882, -0.9115]],
+    [25, 0.1123, [20, 13.9, -0.7499, 0.4793], [13, -0.0899, -0.7233, 0.6489]],
+    [28, 0.2401, [25, 0.1346, -0.9006, -0.2187], [27, 1.063, -0.0372, 1.051]],
+    [21, 4.0859, [0, 5.5228, -0.5034, 0.2838], -0.9367],
+    [28, 0.3307, [20, 18.9167, -0.5304, 0.7303], [3, -0.0987, -0.7813, 0.3304]],
+    [21, 4.0859, [25, 0.2023, -0.1484, 0.4355], -0.8976],
+    [21, 4.0859, [18, 15.45, -0.2396, 0.3036], -0.86],
+    [30, -0.0898, -0.838, [1, 4.194, -0.7073, 0.13]],
+    [12, 2.2757, [2, 1.0661, -0.2944, 0.3239], -0.8567],
+    [4, 0.2478, [4, 0.1542, -0.2219, 0.9467], [11, 0.4002, 0.7298, -0.4422]],
+    [28, 0.1353, [12, 1.0714, -0.8693, -0.0434], [12, 2.2757, 0.1245, -0.8011]],
+    [4, -0.0116, -0.7733, [4, 0.2478, 0.252, -0.2831]],
+    [28, 0.1353, [3, 0.7764, -0.8325, -0.0486], [12, 2.2757, 0.0941, -0.7613]],
+    [25, 0.1123, [13, 1.5182, -0.4513, 0.9059], [2, 0.5648, -0.4685, 0.2997]],
+    [1, 4.194, [28, 0.4026, -0.7861, 0.104], [4, 0.3493, 0.2026, -0.2563]],
+    [12, 2.2757, [25, 0.2023, -0.1287, 0.3088], -0.7585],
+    [25, 0.3578, [2, 1.0661, -0.2268, 0.2569], [19, 15.9, -0.8449, 0.1304]],
+    [26, 0.3523, [7, -0.0133, 0.9539, -0.611], [13, 0.1001, -0.3426, 0.23]],
+    [16, 0.1057, [4, 0.2478, 0.2412, -0.2302], [3, -0.0701, 0.5198, -0.9555]],
+    [14, 0.3418, [30, -0.0898, -0.7113, 0.1507], [30, 0.2777, -0.8696, 0.0372]],
+    [22, 11.5046, [18, 15.45, -0.185, 0.2363], [13, 1.5182, -0.8105, 0.1221]],
+    [21, 4.0859, [4, 0.0305, 0.5875, -0.0494], -0.7069],
+    [4, -0.0116, -0.6971, [4, 0.0305, 0.778, -0.0584]],
+    [19, 24.4, [18, 19.5, -0.1145, 0.4942], [2, 1.0661, -0.7783, 0.32]],
+    [27, 1.063, [7, 0.1686, -0.0274, -0.7269], [0, 7.1263, 0.4889, -0.7426]],
+    [30, -0.0898, -0.6631, [30, -0.0471, 1.2594, -0.0375]],
+    [18, 29.5333, [29, 6.5863, 0.1184, -0.4357], [15, 0.0733, -0.7008, -0.1978]],
+    [25, 0.2023, [7, 0.0, 0.2032, -0.4566], [6, 0.0778, -0.308, 0.7397]],
+    [7, 0.304, [30, 0.2777, -0.1568, 0.2108], -0.6974],
+    [22, 11.5046, [16, 0.1057, 0.098, -0.5882], [13, 1.5182, -0.7623, 0.0253]],
+    [28, 0.1353, [12, 1.0714, -0.7083, 0.0326], [14, 0.3418, 0.108, -0.3322]],
+    [8, 0.2434, [12, 0.3092, 0.6368, -0.0623], [28, 0.5937, -0.4092, 0.4262]],
+    [22, 11.5067, [4, -0.0116, -0.6483, 0.075], [4, 0.1542, 0.0016, -0.7281]],
+    [25, 0.0182, -0.6456, [25, 0.0323, 0.7552, -0.0303]],
+    [13, -0.0899, [7, -0.0048, 0.4781, -0.8138], [13, -0.0576, 1.084, -0.0034]],
+    [30, -0.0898, -0.6309, [30, -0.0471, 0.7109, -0.0177]],
+    [21, 4.0859, [21, 3.6376, -0.0386, 0.4248], -0.6258],
+]
 
 W_DCG = [1.0 / math.log2(i + 2) for i in range(10)]
 
@@ -147,72 +193,31 @@ def _platform_drift(games):
     return (last / half) / (first / half)
 
 
-def _gbm_prob(x, w):
-    """Gradient-boosted-tree probability for one binned feature vector."""
-    cuts = w["gbm_cuts"]
-    binned = []
-    for j, v in enumerate(x):
-        qs = cuts[j]
-        b = bisect.bisect_right(qs, v) - 1
-        if b < 0:
-            b = 0
-        elif b > len(qs) - 2:
-            b = len(qs) - 2
-        binned.append(b)
-    total = w["gbm_base"]
-    for tree in w["gbm_trees"]:
-        node = tree
-        while isinstance(node, list):
-            if binned[node[0]] <= node[1]:
-                node = node[2]
-            else:
-                node = node[3]
-        total += w["gbm_lr"] * node
+def _tree_value(x, node):
+    """Walk one tree ([feat, threshold, left, right] nodes, float leaves)
+    and return its leaf value for feature vector x."""
+    while isinstance(node, list):
+        node = node[2] if x[node[0]] <= node[1] else node[3]
+    return node
+
+
+def _gbm_prob(x):
+    """Gradient-boosted-tree probability for one feature vector."""
+    total = _GBM_BASE
+    for tree in _GBM_TREES:
+        total += _GBM_LR * _tree_value(x, tree)
     return _sigmoid(total)
 
 
 def _score_games(games, drift):
     """Return [(probability, game_id, s14_old), ...] for eligible games."""
-    w = _W
-    feats = w["feats"]
-    rw = w["ridge_w"]
-    rmu = w["ridge_mu"]
-    rsd = w["ridge_sd"]
-    cw = w["cal_w"]
-    cmu = w["cal_mu"]
-    csd = w["cal_sd"]
     out = []
     for game in games:
         if game.get("visits", 0) >= 25000:
             continue
         f = _features(game, drift)
-        x = [f[name] for name in feats]
-        # Ridge on log future visits, then calibrated to a probability.
-        ridge = rw[0]
-        for j, v in enumerate(x):
-            ridge += rw[j + 1] * (v - rmu[j]) / rsd[j]
-        cal_in = [ridge, drift, f["logL"]]
-        z = cw[0]
-        for j, v in enumerate(cal_in):
-            z += cw[j + 1] * (v - cmu[j]) / csd[j]
-        p_ridge = _sigmoid(z)
-        p_gbm = _gbm_prob(x, w)
-        p = w["w_gbm"] * p_gbm + (1.0 - w["w_gbm"]) * p_ridge
-        out.append((p, str(game.get("id")), f["s14_old"]))
-    return out
-
-
-def _fallback_scores(games):
-    """Simple heuristic used only if weights.json cannot be loaded."""
-    out = []
-    for game in games:
-        if game.get("visits", 0) >= 25000:
-            continue
-        d = game.get("daily_visits") or [0]
-        last3 = sum(d[-3:]) / 3.0
-        s14 = max(-0.3, min(0.5, _logslope(d, 14)))
-        p = 1.0 / (1.0 + math.exp(-(math.log1p(last3) - 6.0 + 4.0 * s14)))
-        out.append((p, str(game.get("id")), s14))
+        x = [f[name] for name in _FEATS]
+        out.append((_gbm_prob(x), str(game.get("id")), f["s14_old"]))
     return out
 
 
@@ -240,7 +245,7 @@ def rank_snapshot(snapshot):
     """Return the ranked list of game ids for one snapshot dict."""
     games = snapshot.get("games") or []
     drift = _platform_drift(games)
-    scored = _score_games(games, drift) if _W is not None else _fallback_scores(games)
+    scored = _score_games(games, drift)
     if not scored:
         return []
     scored.sort(key=lambda t: (-t[0], t[1]))
